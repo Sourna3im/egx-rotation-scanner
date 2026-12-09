@@ -30,17 +30,82 @@ DEFAULT_TICKERS = [
 ]
 
 SHEET_NAME = os.environ.get("SHEET_NAME", "EGX_Scanner_Data")
-TAB_NAME = os.environ.get("TAB_NAME", "Signals_Latest")
-UNIVERSE_TAB = os.environ.get("UNIVERSE_TAB", "Universe")
-MIN_ADV20_EGP = float(os.environ.get("MIN_ADV20_EGP", "5000000"))
-MIN_HISTORY_BARS = int(os.environ.get("MIN_HISTORY_BARS", "150"))
+CONFIG_TAB = os.environ.get("CONFIG_TAB", "Config")
+ENV_TAB_NAME = os.environ.get("TAB_NAME", "Signals_Latest")
+ENV_UNIVERSE_TAB = os.environ.get("UNIVERSE_TAB", "Universe")
+ENV_MIN_ADV20_EGP = float(os.environ.get("MIN_ADV20_EGP", "5000000"))
+ENV_MIN_HISTORY_BARS = int(os.environ.get("MIN_HISTORY_BARS", "150"))
+ENV_HISTORY_PERIOD = os.environ.get("HISTORY_PERIOD", "2y")
+ENV_TIMEZONE = os.environ.get("TIMEZONE", "Africa/Cairo")
 
 
-def load_or_seed_universe(sh):
+def parse_float(val, default):
     try:
-        uni_ws = sh.worksheet(UNIVERSE_TAB)
+        if val is None or str(val).strip() == "":
+            return default
+        cleaned = str(val).strip().replace(",", "").replace(" ", "")
+        return float(cleaned)
+    except (ValueError, TypeError):
+        return default
+
+
+def parse_int(val, default):
+    try:
+        if val is None or str(val).strip() == "":
+            return default
+        cleaned = str(val).strip().replace(",", "").replace(" ", "")
+        return int(float(cleaned))
+    except (ValueError, TypeError):
+        return default
+
+
+def load_sheet_config(sh):
+    """Reads scanner settings from the Config tab with safe fallbacks."""
+    settings = {
+        "SIGNALS_TAB": ENV_TAB_NAME,
+        "UNIVERSE_TAB": ENV_UNIVERSE_TAB,
+        "MIN_ADV20_EGP": ENV_MIN_ADV20_EGP,
+        "MIN_HISTORY_BARS": ENV_MIN_HISTORY_BARS,
+        "HISTORY_PERIOD": ENV_HISTORY_PERIOD,
+        "TIMEZONE": ENV_TIMEZONE,
+    }
+
+    try:
+        cfg_ws = sh.worksheet(CONFIG_TAB)
     except gspread.WorksheetNotFound:
-        uni_ws = sh.add_worksheet(title=UNIVERSE_TAB, rows=120, cols=3)
+        print(f"Config tab '{CONFIG_TAB}' not found; using default/env settings.")
+        return settings
+
+    rows = cfg_ws.get_all_values()
+    raw_map = {}
+    for row in rows[1:]:
+        if len(row) >= 2:
+            k = str(row[0]).strip()
+            v = str(row[1]).strip()
+            if k and not k.startswith("[") and not k.startswith("=") and not k.startswith("#") and v != "":
+                raw_map[k] = v
+
+    if "SIGNALS_TAB" in raw_map:
+        settings["SIGNALS_TAB"] = raw_map["SIGNALS_TAB"]
+    if "UNIVERSE_TAB" in raw_map:
+        settings["UNIVERSE_TAB"] = raw_map["UNIVERSE_TAB"]
+    if "MIN_ADV20_EGP" in raw_map:
+        settings["MIN_ADV20_EGP"] = max(0.0, parse_float(raw_map["MIN_ADV20_EGP"], ENV_MIN_ADV20_EGP))
+    if "MIN_HISTORY_BARS" in raw_map:
+        settings["MIN_HISTORY_BARS"] = max(60, parse_int(raw_map["MIN_HISTORY_BARS"], ENV_MIN_HISTORY_BARS))
+    if "HISTORY_PERIOD" in raw_map:
+        settings["HISTORY_PERIOD"] = raw_map["HISTORY_PERIOD"]
+    if "TIMEZONE" in raw_map:
+        settings["TIMEZONE"] = raw_map["TIMEZONE"]
+
+    return settings
+
+
+def load_or_seed_universe(sh, universe_tab):
+    try:
+        uni_ws = sh.worksheet(universe_tab)
+    except gspread.WorksheetNotFound:
+        uni_ws = sh.add_worksheet(title=universe_tab, rows=120, cols=3)
 
     col_vals = [v.strip().upper() for v in uni_ws.col_values(1) if v and v.strip()]
     tickers = list(dict.fromkeys(v for v in col_vals if v != "TICKER" and v.endswith(".CA")))
@@ -94,15 +159,30 @@ def main():
     gc = gspread.authorize(creds)
 
     sh = gc.open(SHEET_NAME)
-    tickers = load_or_seed_universe(sh)
+    cfg = load_sheet_config(sh)
 
-    raw = yf.download(tickers, period="2y", auto_adjust=True, progress=False)
+    signals_tab = cfg["SIGNALS_TAB"]
+    universe_tab = cfg["UNIVERSE_TAB"]
+    min_adv20_egp = cfg["MIN_ADV20_EGP"]
+    min_history_bars = cfg["MIN_HISTORY_BARS"]
+    history_period = cfg["HISTORY_PERIOD"]
+    tz_name = cfg["TIMEZONE"]
+
+    print(
+        f"Loaded Config -> Universe: '{universe_tab}', Signals: '{signals_tab}', "
+        f"MIN_ADV20_EGP: {min_adv20_egp:,.0f}, MIN_HISTORY_BARS: {min_history_bars}, "
+        f"HISTORY_PERIOD: '{history_period}', TIMEZONE: '{tz_name}'"
+    )
+
+    tickers = load_or_seed_universe(sh, universe_tab)
+
+    raw = yf.download(tickers, period=history_period, auto_adjust=True, progress=False)
     if raw is None or raw.empty:
         raise RuntimeError("Yahoo Finance returned no data; aborting sheet overwrite.")
 
-    close = extract_field(raw, "Close", tickers[0]).dropna(axis=1, thresh=MIN_HISTORY_BARS).ffill()
+    close = extract_field(raw, "Close", tickers[0]).dropna(axis=1, thresh=min_history_bars).ffill()
     if close.empty:
-        raise RuntimeError(f"No tickers met the {MIN_HISTORY_BARS}-bar minimum history threshold.")
+        raise RuntimeError(f"No tickers met the {min_history_bars}-bar minimum history threshold.")
 
     vol = extract_field(raw, "Volume", tickers[0]).reindex(columns=close.columns).fillna(0.0)
     adv20_egp = (close * vol).rolling(20).mean()
@@ -117,9 +197,9 @@ def main():
     score_blend = (0.5 * roc60 + 0.5 * roc120) / vol20
 
     try:
-        ws = sh.worksheet(TAB_NAME)
+        ws = sh.worksheet(signals_tab)
     except gspread.WorksheetNotFound:
-        ws = sh.add_worksheet(title=TAB_NAME, rows=120, cols=12)
+        ws = sh.add_worksheet(title=signals_tab, rows=120, cols=12)
 
     latest_close = close.iloc[-1]
     latest_ema50 = ema50.iloc[-1]
@@ -129,9 +209,16 @@ def main():
     latest_scr = score_blend.iloc[-1]
     latest_adv20 = adv20_egp.iloc[-1]
 
+    try:
+        tz = ZoneInfo(tz_name)
+        tz_label = tz_name.split("/")[-1].replace("_", " ")
+    except Exception:
+        tz = ZoneInfo("Africa/Cairo")
+        tz_label = "Cairo"
+
     bar_date = str(close.index[-1].date())
-    cairo_now = datetime.now(ZoneInfo("Africa/Cairo")).strftime("%H:%M:%S")
-    sync_time = f"{bar_date} ({cairo_now} Cairo)"
+    local_now = datetime.now(tz).strftime("%H:%M:%S")
+    sync_time = f"{bar_date} ({local_now} {tz_label})"
 
     out_rows = [[
         "Ticker", "Close", "EMA50", "AboveEMA50",
@@ -144,7 +231,7 @@ def main():
 
     for t in ranked_tickers:
         adv_val = float(latest_adv20[t]) if not np.isnan(latest_adv20[t]) else 0.0
-        if adv_val < MIN_ADV20_EGP:
+        if adv_val < min_adv20_egp:
             filtered_low_adv.append(t)
             continue
 
@@ -171,7 +258,7 @@ def main():
 
     if len(out_rows) <= 1:
         raise RuntimeError(
-            f"No tickers passed the >= {MIN_ADV20_EGP:,.0f} EGP ADV20 filter; keeping existing Signals_Latest."
+            f"No tickers passed the >= {min_adv20_egp:,.0f} EGP ADV20 filter; keeping existing {signals_tab}."
         )
 
     ws.clear()
@@ -180,9 +267,9 @@ def main():
     missing_hist = sorted(set(tickers) - set(close.columns))
     print(f"Synced {len(out_rows) - 1}/{len(tickers)} liquid tickers as of {sync_time}")
     if missing_hist:
-        print(f"Dropped (<{MIN_HISTORY_BARS} bars): {', '.join(missing_hist)}")
+        print(f"Dropped (<{min_history_bars} bars): {', '.join(missing_hist)}")
     if filtered_low_adv:
-        print(f"Filtered (<{MIN_ADV20_EGP / 1e6:.1f}M EGP ADV20): {', '.join(filtered_low_adv)}")
+        print(f"Filtered (<{min_adv20_egp / 1e6:.1f}M EGP ADV20): {', '.join(filtered_low_adv)}")
 
 
 if __name__ == "__main__":

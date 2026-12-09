@@ -2,18 +2,29 @@ name: Run EGX Scanner
 
 on:
   workflow_dispatch:
+  schedule:
+    # Runs Thursdays at 12:35 UTC (14:35 Cairo EET, right after EGX close and before the 15:00 digest)
+    - cron: "35 12 * * 4"
 
 jobs:
   scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install yfinance pandas numpy gspread google-auth
-      - env:
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy gspread google-auth
+
+      - name: Run EGX scanner
+        env:
           GCP_SERVICE_ACCOUNT_JSON: ${{ secrets.GCP_SERVICE_ACCOUNT_JSON }}
           SHEET_NAME: EGX_Scanner_Data
           TAB_NAME: Signals_Latest
+          UNIVERSE_TAB: Universe
         run: python scanner.py
